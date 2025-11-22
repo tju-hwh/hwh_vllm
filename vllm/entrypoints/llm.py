@@ -45,6 +45,7 @@ from vllm.utils import (Counter, Device, deprecate_args, deprecate_kwargs,
                         is_list_of)
 
 import os
+from typing import Iterable
 
 logger = init_logger(__name__)
 
@@ -474,6 +475,84 @@ class LLM:
 
         outputs = self._run_engine(use_tqdm=use_tqdm)
         return self.engine_class.validate_outputs(outputs, RequestOutput)
+    
+    
+    def stream_generate(
+        self,
+        prompts: Union[Union[PromptType, Sequence[PromptType]],
+                       Optional[Union[str, list[str]]]] = None,
+        sampling_params: Optional[Union[SamplingParams,
+                                        Sequence[SamplingParams]]] = None,
+        prompt_token_ids: Optional[Union[list[int], list[list[int]]]] = None,
+        use_tqdm: bool = True,
+        lora_request: Optional[Union[list[LoRARequest], LoRARequest]] = None,
+        prompt_adapter_request: Optional[PromptAdapterRequest] = None,
+        guided_options_request: Optional[Union[LLMGuidedOptions,
+                                               GuidedDecodingRequest]] = None,
+        priority: Optional[list[int]] = None,
+        pop_outputs: int = 4,
+    ) -> Iterable[list[RequestOutput]]:
+        """
+        新增的“流式”生成接口：
+        - 不一次性返回所有 RequestOutput
+        - 而是一个 generator, 每次 yield 一个 list[RequestOutput]，长度最多 pop_outputs
+        """
+        runner_type = self.llm_engine.model_config.runner_type
+        if runner_type not in ["generate", "transcription"]:
+            messages = [
+                "LLM.stream_generate() is only supported for "
+                "(conditional) generation models.",
+            ]
+            supported_runner_types = (
+                self.llm_engine.model_config.supported_runner_types
+            )
+            if "generate" in supported_runner_types:
+                messages.append(
+                    "Your model supports the 'generate' runner, but is "
+                    f"currently initialized for the '{runner_type}' runner. "
+                    "Please initialize vLLM using `--task generate`."
+                )
+            raise ValueError(" ".join(messages))
+        
+        
+        parsed_prompts = prompts
+        
+        if isinstance(guided_options_request, dict):
+            if len(guided_options_request) > 1:
+                raise ValueError(
+                    "You can only use one guided decoding but multiple is "
+                    f"specified: {guided_options_request}"
+                )
+            guided_options_request = GuidedDecodingRequest(
+                **guided_options_request
+            )
+            
+        if sampling_params is None:
+            sampling_params = self.get_default_sampling_params()
+            
+        # 把所有 request 注册进 llm_engine
+        self._validate_and_add_requests(
+            prompts=parsed_prompts,
+            params=sampling_params,
+            lora_request=lora_request,
+            prompt_adapter_request=prompt_adapter_request,
+            guided_options=guided_options_request,
+            priority=priority,
+        )
+        
+        # 然后用 _run_engine_stream 逐批跑
+        for chunk in self._run_engine_stream(
+            use_tqdm=use_tqdm,
+            pop_outputs=pop_outputs,
+        ):
+            # 每个 chunk 都是 list[RequestOutput/PoolingRequestOutput]
+            # 做类型校验并 yield 出去
+            validated_chunk = self.engine_class.validate_outputs(
+                chunk, RequestOutput
+            )
+            yield validated_chunk
+        
+    
 
     def collective_rpc(self,
                        method: Union[str, Callable[..., _R]],
@@ -1424,14 +1503,21 @@ class LLM:
         outputs: list[Union[RequestOutput, PoolingRequestOutput]] = []
         total_in_toks = 0
         total_out_toks = 0
+        
+        step_index = 0
+        finish_map = {}
+        
         while self.llm_engine.has_unfinished_requests():
+            step_index+=1
+            finish_map[step_index] = len(outputs)
+            # print(f"finish nums = {len(outputs)}, step_index = {step_index}")
             step_outputs = self.llm_engine.step()
             for output in step_outputs:
                 if output.finished:
                     outputs.append(output)
                     
-                    if len(outputs) % pop_outputs==0:
-                        print(f"pop_outputs time ====== finish some prompts { list(map(lambda x: x.request_id, outputs)) }")
+                    # if len(outputs) % pop_outputs==0:
+                    #     print(f"pop_outputs time ====== finish some prompts { list(map(lambda x: x.request_id, outputs)) }")
                     
                     if use_tqdm:
                         if isinstance(output, RequestOutput):
@@ -1451,9 +1537,48 @@ class LLM:
                         else:
                             pbar.update(1)
 
+        # print(f"the end, finish nums = {len(outputs)}, step_index = {step_index}")
+        # last step, the last prompt finish
+        step_index+=1
+        finish_map[step_index] = len(outputs)
+        for k, v in finish_map.items():
+            print(f"k&v {k, v}")
+
+        
         if use_tqdm:
             pbar.close()
         # Sort the outputs by request ID.
         # This is necessary because some requests may be finished earlier than
         # its previous requests.
         return sorted(outputs, key=lambda x: int(x.request_id))
+    
+    
+    def _run_engine_stream(
+        self, *, use_tqdm: bool, pop_outputs: int,
+    ) -> Iterable[list[Union[RequestOutput, PoolingRequestOutput]]]:
+        """
+        类似 _run_engine, 但不是一次性返回全部 outputs,
+        而是每凑够 pop_outputs 个 finished request,就 yield 一次 list[RequestOutput]。
+        最后如果还有不足 pop_outputs 的剩余,也会再 yield 一次。
+        """
+        outputs_chunk: list[Union[RequestOutput, PoolingRequestOutput]] = []
+        total_in_toks = 0
+        total_out_toks = 0
+        
+        while self.llm_engine.has_unfinished_requests():
+            step_outputs = self.llm_engine.step()
+            for output in step_outputs:
+                if output.finished:
+                    outputs_chunk.append(output)
+                    
+                    # ★ 关键：攒够 pop_outputs 个就 yield 一次
+                    if len(outputs_chunk) >= pop_outputs:
+                        yield outputs_chunk
+                        outputs_chunk = []
+        
+        # while 结束，说明所有 request 都 finished 了
+        # 如果还有剩下没凑满 pop_outputs 的，也要再 yield 一次
+        if outputs_chunk:
+            yield outputs_chunk
+
+                    
